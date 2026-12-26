@@ -51,6 +51,7 @@ func TestManagerReconcile(t *testing.T) {
 		{name: "active renews", source: fakeSource{active: true}, failurePolicy: FailurePolicyAwake, wantPokes: 1},
 		{name: "idle expires naturally", source: fakeSource{}, failurePolicy: FailurePolicyAwake, wantPokes: 0},
 		{name: "source error fails awake", source: fakeSource{err: errors.New("down")}, failurePolicy: FailurePolicyAwake, wantPokes: 1},
+		{name: "source timeout while manager is live", source: fakeSource{err: context.DeadlineExceeded}, failurePolicy: FailurePolicyAwake, wantPokes: 1},
 		{name: "source error can ignore", source: fakeSource{err: errors.New("down")}, failurePolicy: FailurePolicyIgnore, wantPokes: 0},
 		{name: "last-known fails awake before first success", source: fakeSource{err: errors.New("down")}, failurePolicy: FailurePolicyLastKnown, wantPokes: 1},
 	}
@@ -124,4 +125,64 @@ func TestManagerSharedTargetKeepsDemandFromAnySource(t *testing.T) {
 	sources[1].Source = fakeSource{err: errors.New("unavailable")}
 	manager.reconcile(t.Context(), sources[1])
 	assert.Equal(t, len(poker.calls), 2)
+}
+
+type blockedDemand struct{ started chan<- struct{} }
+
+func (b blockedDemand) Active(ctx context.Context) (bool, error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+type notifyingPoker struct{ calls chan string }
+
+func (p notifyingPoker) Poke(_ context.Context, target TargetConfig, _ time.Duration) error {
+	p.calls <- target.Group
+	return nil
+}
+
+func TestConcurrentDemandCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{}, 1)
+	poker := notifyingPoker{calls: make(chan string, 2)}
+	sources := []NamedSource{
+		{Config: SourceConfig{Name: "blocked", Target: TargetConfig{Group: "blocked"}, FailurePolicy: FailurePolicyAwake}, Source: blockedDemand{started}},
+		{Config: SourceConfig{Name: "ready", Target: TargetConfig{Group: "ready"}}, Source: fakeSource{active: true}},
+	}
+	m := NewManagerWithSources(time.Hour, poker, sources, testLogger())
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx) }()
+	timeout := time.After(5 * time.Second)
+	select {
+	case <-started:
+	case <-timeout:
+		t.Fatal("blocked source never started")
+	}
+	select {
+	case group := <-poker.calls:
+		assert.Equal(t, group, "ready")
+	case <-timeout:
+		t.Fatal("blocked source delayed independent demand")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		assert.NilError(t, err)
+	case <-timeout:
+		t.Fatal("manager failed to join workers on cancellation")
+	}
+	assert.Equal(t, len(poker.calls), 0, "shutdown must not trigger fail-awake")
+}
+
+func TestDemandCancellationBeforeCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := make(chan struct{}, 1)
+	poker := &fakePoker{}
+	manager := NewManagerWithSources(time.Hour, poker, nil, testLogger())
+	manager.reconcile(ctx, NamedSource{Source: blockedDemand{started}})
+	assert.Equal(t, len(started), 0)
+	assert.Equal(t, len(poker.calls), 0)
 }

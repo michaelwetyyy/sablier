@@ -93,7 +93,15 @@ func (m *Manager) runSource(ctx context.Context, source NamedSource) {
 }
 
 func (m *Manager) reconcile(ctx context.Context, source NamedSource) {
+	if ctx.Err() != nil {
+		return
+	}
 	active, err := source.Source.Active(ctx)
+	// Manager shutdown is not a failed demand check. Preserve fail-awake
+	// for request timeouts while the parent context is still live.
+	if ctx.Err() != nil {
+		return
+	}
 	checkErr := err
 	if err != nil {
 		m.logger.ErrorContext(ctx, "demand source check failed",
